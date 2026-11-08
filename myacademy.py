@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - lê cursos, aulas e arquivos de uma pasta.
+"""MyAcademy - mostra os cursos em um site local.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -7,6 +7,12 @@ import argparse
 import os
 import re
 import sys
+import html
+import json
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 
@@ -113,25 +119,220 @@ def ler_biblioteca(pasta, modo="cursos"):
     return cursos
 
 
-def mostrar(cursos):
-    """Imprime no terminal o que foi encontrado."""
-    for c in cursos:
-        n = sum(len(a["itens"]) for a in c["aulas"])
-        mb = sum(i["tam"] for a in c["aulas"] for i in a["itens"]) / 1e6
-        print(f"\n{c['nome']}  ({len(c['aulas'])} aulas, {n} etapas, {mb:.1f} MB)")
+
+# =====================================================================
+# 2) GUARDAR OS DADOS
+# =====================================================================
+CURSOS = []     # lista de cursos na memória (some quando o programa fecha)
+ITENS = {}      # id -> item
+ORDEM = {}      # id do curso -> ids dos itens na ordem
+
+
+def carregar_memoria(cursos):
+    """Numera cursos, aulas e itens para podermos usar ids nos endereços (/curso/1, /aula/7)."""
+    CURSOS.clear(); ITENS.clear(); ORDEM.clear()
+    id_aula = id_item = 0
+    for id_curso, c in enumerate(cursos, 1):
+        c["id"], ORDEM[id_curso] = id_curso, []
         for a in c["aulas"]:
-            print(f"   - {a['nome']}")
-            for i in a["itens"]:
-                print(f"        [{i['tipo']}] {i['titulo']}")
+            id_aula += 1
+            a["id"] = id_aula
+            for it in a["itens"]:
+                id_item += 1
+                it.update(id=id_item, curso_id=id_curso, aula_nome=a["nome"])
+                ITENS[id_item] = it
+                ORDEM[id_curso].append(id_item)
+        CURSOS.append(c)
+
+
+def listar_cursos():
+    return [{"id": c["id"], "nome": c["nome"], "n": sum(len(a["itens"]) for a in c["aulas"])} for c in CURSOS]
+
+
+def obter_curso(cid):
+    return next((c for c in CURSOS if c["id"] == cid), None)
+
+
+def obter_item(iid):
+    it = ITENS.get(iid)
+    if not it:
+        return None
+    ordem = ORDEM[it["curso_id"]]
+    k = ordem.index(iid)
+    return dict(it, curso=obter_curso(it["curso_id"])["nome"], anterior=ordem[k - 1] if k else None,
+                proximo=ordem[k + 1] if k + 1 < len(ordem) else None)
+
+
+
+
+# =====================================================================
+# SERVIDOR WEB
+# =====================================================================
+def esc(texto):
+    return html.escape(str(texto if texto is not None else ""))
+
+
+def mmss(seg):
+    seg = int(seg or 0)
+    return f"{seg // 60}:{seg % 60:02d}"
+
+
+def fmt_min(seg):
+    m = int((seg or 0) // 60)
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
+def pagina(titulo, corpo, extra=""):
+    """Moldura comum de todas as páginas."""
+    marca = '<a href="/"><strong>MyAcademy</strong></a>'
+    menu = '<a href="/">Início</a>'
+    busca = ""
+    return f"""<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(titulo)} - MyAcademy</title>
+{extra}
+</head>
+<body>
+<header>
+{marca}
+<nav>{menu}</nav>
+{busca}
+</header>
+<main>
+{corpo}
+</main>
+</body>
+</html>"""
+
+
+def pagina_inicio():
+    cursos = listar_cursos()
+    corpo = "<h1>Seus cursos</h1>"
+    if not cursos:
+        corpo += "<p>Nenhum curso encontrado. Confira a pasta informada.</p>"
+    itens = ""
+    for c in cursos:
+        off = ""
+        extra = ""
+        itens += f'<li class="cartao"><a href="/curso/{c["id"]}">{esc(c["nome"])}</a> <span class="mudo">{c["n"]} etapas</span>{extra}{off}</li>\n'
+    return pagina("Início", corpo + f'<ul class="cursos">{itens}</ul>')
+
+
+def linha_item(it):
+    marca = ""
+    titulo = esc(it["titulo"])     # a página da aula ainda não existe
+    return f'<li class="{"feito" if it.get("feito") else ""}">{marca}{titulo} <span class="mudo">{esc(it["tipo"])}</span></li>'
+
+
+def pagina_curso(cid):
+    cu = obter_curso(cid)
+    if not cu:
+        return None
+    corpo = f'<p><a href="/">Início</a></p><h1>{esc(cu["nome"])}</h1>'
+    for a in cu["aulas"]:
+        corpo += f'<h2>{esc(a["nome"])}</h2><ol>' + "".join(linha_item(i) for i in a["itens"]) + "</ol>"
+    return pagina(cu["nome"], corpo)
+
+
+
+
+def pagina_item(iid):
+    it = obter_item(iid)
+    if not it:
+        return None
+    corpo = f'<p><a href="/">Início</a> / <a href="/curso/{it["curso_id"]}">{esc(it["curso"])}</a></p><h1>{esc(it["titulo"])}</h1>'
+    corpo += "<p>Arquivos desta etapa:</p><ul>" + "".join(f"<li>{esc(n)}</li>" for n in nomes_do_item(it)) + "</ul>"
+    if it["md"]:
+        try:
+            with open(os.path.join(it["pasta"], it["md"]), encoding="utf-8", errors="replace") as f:
+                corpo += f'<pre class="texto">{esc(f.read(200000))}</pre>'
+        except OSError:
+            corpo += "<p>Não consegui abrir o texto (o disco está conectado?).</p>"
+    nav = ""
+    if it["anterior"]:
+        nav += f'<a href="/aula/{it["anterior"]}">← Anterior</a> '
+    if it["proximo"]:
+        nav += f'<a href="/aula/{it["proximo"]}">Próxima →</a>'
+    corpo += f"<p>{nav}</p>"
+    scripts = ""
+    return pagina(it["titulo"], corpo, scripts)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):          # silencia o log de cada requisição
+        pass
+
+    def enviar(self, corpo, tipo="text/html; charset=utf-8", codigo=200, extra=None):
+        if isinstance(corpo, str):
+            corpo = corpo.encode("utf-8")
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(corpo)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def nao_achei(self):
+        self.enviar(pagina("Não encontrado", "<h1>Página não encontrada</h1><p><a href='/'>Voltar ao início</a></p>"), codigo=404)
+
+    def redirecionar(self, destino):
+        self.send_response(303)
+        self.send_header("Location", destino)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        partes = [p for p in unquote(url.path).split("/") if p]
+        qs = parse_qs(url.query)
+        try:
+            if not partes:
+                return self.enviar(pagina_inicio())
+            if partes[0] == "curso" and len(partes) > 1 and partes[1].isdigit():
+                p = pagina_curso(int(partes[1]))
+                return self.enviar(p) if p else self.nao_achei()
+            self.nao_achei()
+        except Exception as e:  # noqa
+            self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="MyAcademy - lê uma pasta de cursos")
-    ap.add_argument("--pasta", required=True, help="pasta que contém seus cursos")
+    ap = argparse.ArgumentParser(description="MyAcademy - biblioteca de estudos offline")
+    ap.add_argument("--pasta", help="pasta que contém seus cursos (cada subpasta é um curso)")
+    ap.add_argument("--porta", type=int, default=8765)
+    ap.add_argument("--nao-abrir", action="store_true", help="não abre o navegador sozinho")
     a = ap.parse_args()
-    if not os.path.isdir(a.pasta):
-        sys.exit("Essa pasta não existe: " + a.pasta)
-    mostrar(ler_biblioteca(a.pasta))
+
+    if not a.pasta or not os.path.isdir(a.pasta):
+        sys.exit("Use: python myacademy.py --pasta \"D:\\Cursos\"")
+    print("Lendo as pastas...")
+    carregar_memoria(ler_biblioteca(a.pasta))
+
+    srv = None
+    for porta in range(a.porta, a.porta + 10):         # se a porta estiver ocupada, tenta a próxima
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", porta), Handler)
+            break
+        except OSError:
+            continue
+    if srv is None:
+        sys.exit("Não consegui abrir nenhuma porta.")
+    srv.daemon_threads = True
+    url = f"http://localhost:{porta}"
+    print("=" * 56)
+    print(" MyAcademy rodando em:", url)
+    print(" Para encerrar, feche esta janela ou pressione Ctrl+C.")
+    print("=" * 56)
+    if not a.nao_abrir:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nEncerrado.")
 
 
 if __name__ == "__main__":
