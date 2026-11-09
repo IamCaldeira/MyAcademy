@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - mostra os cursos em um site local.
+"""MyAcademy - site local com páginas de curso e de aula.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -223,7 +223,7 @@ def pagina_inicio():
 
 def linha_item(it):
     marca = ""
-    titulo = esc(it["titulo"])     # a página da aula ainda não existe
+    titulo = f'<a href="/aula/{it["id"]}">{esc(it["titulo"])}</a>'
     return f'<li class="{"feito" if it.get("feito") else ""}">{marca}{titulo} <span class="mudo">{esc(it["tipo"])}</span></li>'
 
 
@@ -294,6 +294,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(pagina_inicio())
             if partes[0] == "curso" and len(partes) > 1 and partes[1].isdigit():
                 p = pagina_curso(int(partes[1]))
+                return self.enviar(p) if p else self.nao_achei()
+            if partes[0] == "aula" and len(partes) > 1 and partes[1].isdigit():
+                p = pagina_item(int(partes[1]))
                 return self.enviar(p) if p else self.nao_achei()
             self.nao_achei()
         except Exception as e:  # noqa
