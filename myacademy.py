@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - toca os vídeos no navegador, com legendas.
+"""MyAcademy - guarda os cursos em um banco SQLite.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -13,6 +13,9 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
+import hashlib
+import sqlite3
+import threading
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 
@@ -125,44 +128,114 @@ def ler_biblioteca(pasta, modo="cursos"):
 # =====================================================================
 # 2) GUARDAR OS DADOS
 # =====================================================================
-CURSOS = []     # lista de cursos na memória (some quando o programa fecha)
-ITENS = {}      # id -> item
-ORDEM = {}      # id do curso -> ids dos itens na ordem
+_local = threading.local()
 
 
-def carregar_memoria(cursos):
-    """Numera cursos, aulas e itens para podermos usar ids nos endereços (/curso/1, /aula/7)."""
-    CURSOS.clear(); ITENS.clear(); ORDEM.clear()
-    id_aula = id_item = 0
-    for id_curso, c in enumerate(cursos, 1):
-        c["id"], ORDEM[id_curso] = id_curso, []
-        for a in c["aulas"]:
-            id_aula += 1
-            a["id"] = id_aula
+def db():
+    """Uma conexão SQLite por thread (o servidor atende várias abas ao mesmo tempo)."""
+    c = getattr(_local, "c", None)
+    if c is None:
+        c = sqlite3.connect(os.path.join(AQUI, "myacademy.db"), timeout=30)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        _local.c = c
+    return c
+
+
+def iniciar_db():
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS cursos(id INTEGER PRIMARY KEY, lib_id INT, rel TEXT, nome TEXT,
+        nome_norm TEXT, ord INT, visto INT, UNIQUE(lib_id, rel));
+    CREATE TABLE IF NOT EXISTS aulas(id INTEGER PRIMARY KEY, curso_id INT, rel TEXT, nome TEXT, grupo TEXT,
+        pasta TEXT, ord INT, visto INT, UNIQUE(curso_id, rel));
+    CREATE TABLE IF NOT EXISTS itens(id INTEGER PRIMARY KEY, chave TEXT UNIQUE, pid TEXT, curso_id INT, aula_id INT,
+        seq INT, titulo TEXT, titulo_norm TEXT, tipo TEXT, mp4 TEXT, md TEXT, html TEXT, vtts TEXT, tam INT,
+        conteudo_norm TEXT, visto INT);
+    CREATE INDEX IF NOT EXISTS ix_itens_curso ON itens(curso_id, seq);
+    CREATE INDEX IF NOT EXISTS ix_itens_pid ON itens(pid);
+    """)
+    c.commit()
+
+
+
+
+def gravar_biblioteca(lib_id, cursos):
+    """Grava (ou atualiza) os cursos no banco. O que sumiu das pastas é apagado no final."""
+    c = db()
+    gen = int(time.time() * 1000)
+    for ordem, cu in enumerate(cursos):
+        c.execute("""INSERT INTO cursos(lib_id,rel,nome,nome_norm,ord,visto) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(lib_id,rel) DO UPDATE SET nome=excluded.nome,nome_norm=excluded.nome_norm,ord=excluded.ord,visto=excluded.visto""",
+                  (lib_id, cu["rel"], cu["nome"], cu["nome"].lower(), ordem, gen))
+        curso_id = c.execute("SELECT id FROM cursos WHERE lib_id=? AND rel=?", (lib_id, cu["rel"])).fetchone()[0]
+        seq = 0
+        for n_aula, a in enumerate(cu["aulas"]):
+            c.execute("""INSERT INTO aulas(curso_id,rel,nome,grupo,pasta,ord,visto) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(curso_id,rel) DO UPDATE SET nome=excluded.nome,grupo=excluded.grupo,pasta=excluded.pasta,ord=excluded.ord,visto=excluded.visto""",
+                      (curso_id, a["rel"], a["nome"], a["grupo"], a["pasta"], n_aula, gen))
+            aula_id = c.execute("SELECT id FROM aulas WHERE curso_id=? AND rel=?", (curso_id, a["rel"])).fetchone()[0]
+            total_aula = sum(i["tam"] for i in a["itens"])
             for it in a["itens"]:
-                id_item += 1
-                it.update(id=id_item, curso_id=id_curso, aula_nome=a["nome"])
-                ITENS[id_item] = it
-                ORDEM[id_curso].append(id_item)
-        CURSOS.append(c)
+                seq += 1
+                # "pid" identifica o conteúdo (não o caminho): se você mover a pasta, o progresso continua valendo
+                pid = hashlib.sha1(f"{a['nome']}|{it['base']}|{total_aula}|{it['tam']}".encode()).hexdigest()[:16]
+                vtts = json.dumps(it["vtts"])
+                conteudo = ""
+                c.execute("""INSERT INTO itens(chave,pid,curso_id,aula_id,seq,titulo,titulo_norm,tipo,mp4,md,html,vtts,tam,conteudo_norm,visto)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chave) DO UPDATE SET pid=excluded.pid,curso_id=excluded.curso_id,
+                    aula_id=excluded.aula_id,seq=excluded.seq,titulo=excluded.titulo,titulo_norm=excluded.titulo_norm,tipo=excluded.tipo,
+                    mp4=excluded.mp4,md=excluded.md,html=excluded.html,vtts=excluded.vtts,tam=excluded.tam,conteudo_norm=excluded.conteudo_norm,visto=excluded.visto""",
+                          (f"{lib_id}|{a['rel']}|{it['base']}", pid, curso_id, aula_id, seq, it["titulo"], it["titulo"].lower(), it["tipo"],
+                           it.get("mp4"), it.get("md"), it.get("html"), vtts, it["tam"], conteudo, gen))
+    c.execute("DELETE FROM itens WHERE visto<>? AND curso_id IN (SELECT id FROM cursos WHERE lib_id=?)", (gen, lib_id))
+    c.execute("DELETE FROM aulas WHERE visto<>? AND curso_id IN (SELECT id FROM cursos WHERE lib_id=?)", (gen, lib_id))
+    c.execute("DELETE FROM cursos WHERE visto<>? AND lib_id=?", (gen, lib_id))
+    c.commit()
+
+
+def item_de(r):
+    """Transforma uma linha do banco em um dicionário de item."""
+    d = {"id": r["id"], "titulo": r["titulo"], "tipo": r["tipo"], "mp4": r["mp4"], "md": r["md"], "html": r["html"],
+         "vtts": json.loads(r["vtts"] or "[]"), "pasta": r["apasta"], "curso_id": r["curso_id"], "pid": r["pid"], "seq": r["seq"]}
+    return d
+
+
+SQL_PROG = ""
+CAMPOS_PROG = ""
 
 
 def listar_cursos():
-    return [{"id": c["id"], "nome": c["nome"], "n": sum(len(a["itens"]) for a in c["aulas"])} for c in CURSOS]
+    fracao = "0"
+    sql = f"""SELECT cu.id, cu.nome, cu.lib_id, COUNT(i.id) AS n, {fracao} AS feito
+        FROM cursos cu JOIN itens i ON i.curso_id=cu.id {SQL_PROG} GROUP BY cu.id ORDER BY cu.lib_id, cu.ord"""
+    return [{"id": r["id"], "nome": r["nome"], "n": r["n"], "lib_id": r["lib_id"],
+             "pct": round(100 * (r["feito"] or 0) / r["n"], 1) if r["n"] else 0} for r in db().execute(sql)]
 
 
 def obter_curso(cid):
-    return next((c for c in CURSOS if c["id"] == cid), None)
+    cu = db().execute("SELECT * FROM cursos WHERE id=?", (cid,)).fetchone()
+    if not cu:
+        return None
+    aulas, ordem = {}, []
+    for r in db().execute(f"""SELECT i.*, a.id AS aid, a.nome AS anome, a.grupo AS agrupo, a.pasta AS apasta {CAMPOS_PROG}
+            FROM itens i JOIN aulas a ON a.id=i.aula_id {SQL_PROG} WHERE i.curso_id=? ORDER BY i.seq""", (cid,)):
+        if r["aid"] not in aulas:
+            aulas[r["aid"]] = {"id": r["aid"], "nome": r["anome"], "grupo": r["agrupo"] or "", "itens": []}
+            ordem.append(r["aid"])
+        aulas[r["aid"]]["itens"].append(item_de(r))
+    return {"id": cu["id"], "nome": cu["nome"], "lib_id": cu["lib_id"], "aulas": [aulas[a] for a in ordem]}
 
 
 def obter_item(iid):
-    it = ITENS.get(iid)
-    if not it:
+    r = db().execute(f"""SELECT i.*, a.pasta AS apasta, cu.nome AS curso {CAMPOS_PROG}
+        FROM itens i JOIN aulas a ON a.id=i.aula_id JOIN cursos cu ON cu.id=i.curso_id {SQL_PROG} WHERE i.id=?""", (iid,)).fetchone()
+    if not r:
         return None
-    ordem = ORDEM[it["curso_id"]]
-    k = ordem.index(iid)
-    return dict(it, curso=obter_curso(it["curso_id"])["nome"], anterior=ordem[k - 1] if k else None,
-                proximo=ordem[k + 1] if k + 1 < len(ordem) else None)
+    d = item_de(r)
+    ant = db().execute("SELECT id FROM itens WHERE curso_id=? AND seq<? ORDER BY seq DESC LIMIT 1", (r["curso_id"], r["seq"])).fetchone()
+    prox = db().execute("SELECT id FROM itens WHERE curso_id=? AND seq>? ORDER BY seq LIMIT 1", (r["curso_id"], r["seq"])).fetchone()
+    return dict(d, curso=r["curso"], anterior=ant["id"] if ant else None, proximo=prox["id"] if prox else None)
 
 
 
@@ -372,10 +445,14 @@ def main():
     ap.add_argument("--nao-abrir", action="store_true", help="não abre o navegador sozinho")
     a = ap.parse_args()
 
-    if not a.pasta or not os.path.isdir(a.pasta):
-        sys.exit("Use: python myacademy.py --pasta \"D:\\Cursos\"")
-    print("Lendo as pastas...")
-    carregar_memoria(ler_biblioteca(a.pasta))
+    iniciar_db()
+    if a.pasta:
+        if not os.path.isdir(a.pasta):
+            sys.exit("Essa pasta não existe: " + a.pasta)
+        print("Lendo as pastas...")
+        gravar_biblioteca(1, ler_biblioteca(a.pasta))
+    elif not db().execute("SELECT 1 FROM cursos").fetchone():
+        sys.exit("Use: python myacademy.py --pasta \"D:\\Cursos\"  (só na primeira vez)")
 
     srv = None
     for porta in range(a.porta, a.porta + 10):         # se a porta estiver ocupada, tenta a próxima
