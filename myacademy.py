@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - site local com páginas de curso e de aula.
+"""MyAcademy - toca os vídeos no navegador, com legendas.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -20,6 +20,8 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 VIDEO = {".mp4", ".m4v", ".webm"}
 ATIVIDADE = {".html", ".htm"}
 EXTS = VIDEO | ATIVIDADE | {".md", ".vtt"}
+TIPOS_MIDIA = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt; charset=utf-8",
+               ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"}
 
 
 # =====================================================================
@@ -244,7 +246,12 @@ def pagina_item(iid):
     if not it:
         return None
     corpo = f'<p><a href="/">Início</a> / <a href="/curso/{it["curso_id"]}">{esc(it["curso"])}</a></p><h1>{esc(it["titulo"])}</h1>'
-    corpo += "<p>Arquivos desta etapa:</p><ul>" + "".join(f"<li>{esc(n)}</li>" for n in nomes_do_item(it)) + "</ul>"
+    if it["mp4"]:
+        faixas = "".join(f'<track kind="subtitles" srclang="{esc(l if len(l) >= 2 and l != "und" else "pt")}" label="{esc(l)}" src="/media/{iid}/vtt/{esc(n)}"{" default" if k == 0 else ""}>'
+                         for k, (l, n) in enumerate(it["vtts"]))
+        corpo += f'<video controls preload="metadata" width="100%" src="/media/{iid}/video">{faixas}</video>'
+    if it["html"]:
+        corpo += f'<iframe src="/media/{iid}/html" sandbox="allow-scripts" width="100%" height="600"></iframe>'
     if it["md"]:
         try:
             with open(os.path.join(it["pasta"], it["md"]), encoding="utf-8", errors="replace") as f:
@@ -285,6 +292,59 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def enviar_arquivo(self, caminho, tipo):
+        """Envia um arquivo aceitando 'Range' - é isso que permite pular para o meio do vídeo."""
+        try:
+            tam = os.path.getsize(caminho)
+        except OSError:
+            return self.enviar("Arquivo indisponível (o disco está conectado?)", "text/plain; charset=utf-8", 404)
+        ini, fim, codigo = 0, tam - 1, 200
+        faixa = self.headers.get("Range")
+        if faixa:
+            m = re.match(r"bytes=(\d*)-(\d*)", faixa)
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    ini = int(m.group(1))
+                    if m.group(2):
+                        fim = min(int(m.group(2)), tam - 1)
+                else:                                   # "bytes=-500": os últimos 500 bytes
+                    ini = max(0, tam - int(m.group(2)))
+                if ini > fim or ini >= tam:
+                    return self.enviar("", codigo=416, extra={"Content-Range": f"bytes */{tam}"})
+                codigo = 206
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(fim - ini + 1))
+        if codigo == 206:
+            self.send_header("Content-Range", f"bytes {ini}-{fim}/{tam}")
+        self.end_headers()
+        with open(caminho, "rb") as f:
+            f.seek(ini)
+            restante = fim - ini + 1
+            while restante > 0:
+                bloco = f.read(min(65536, restante))
+                if not bloco:
+                    break
+                try:
+                    self.wfile.write(bloco)
+                except (BrokenPipeError, ConnectionResetError):   # você fechou a aba no meio
+                    break
+                restante -= len(bloco)
+
+    def midia(self, partes):
+        """/media/<id>/video   /media/<id>/vtt/<arquivo>   /media/<id>/html"""
+        it = obter_item(int(partes[1])) if len(partes) > 2 and partes[1].isdigit() else None
+        if not it:
+            return self.nao_achei()
+        if partes[2] == "video" and it["mp4"]:
+            return self.enviar_arquivo(os.path.join(it["pasta"], it["mp4"]), TIPOS_MIDIA.get(os.path.splitext(it["mp4"])[1].lower(), "video/mp4"))
+        if partes[2] == "html" and it["html"]:
+            return self.enviar_arquivo(os.path.join(it["pasta"], it["html"]), "text/html; charset=utf-8")
+        if partes[2] == "vtt" and len(partes) > 3 and partes[3] in [n for _, n in it["vtts"]]:   # só serve arquivos que pertencem ao item
+            return self.enviar_arquivo(os.path.join(it["pasta"], partes[3]), TIPOS_MIDIA[".vtt"])
+        self.nao_achei()
+
     def do_GET(self):
         url = urlparse(self.path)
         partes = [p for p in unquote(url.path).split("/") if p]
@@ -298,6 +358,8 @@ class Handler(BaseHTTPRequestHandler):
             if partes[0] == "aula" and len(partes) > 1 and partes[1].isdigit():
                 p = pagina_item(int(partes[1]))
                 return self.enviar(p) if p else self.nao_achei()
+            if partes[0] == "media":
+                return self.midia(partes)
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
