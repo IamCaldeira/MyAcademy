@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - guarda os cursos em um banco SQLite.
+"""MyAcademy - salva onde você parou em cada vídeo.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -25,6 +25,7 @@ ATIVIDADE = {".html", ".htm"}
 EXTS = VIDEO | ATIVIDADE | {".md", ".vtt"}
 TIPOS_MIDIA = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt; charset=utf-8",
                ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"}
+LIMITE_FEITO = 0.92   # assistiu 92% do vídeo? Conta como concluído.
 
 
 # =====================================================================
@@ -154,6 +155,8 @@ def iniciar_db():
         conteudo_norm TEXT, visto INT);
     CREATE INDEX IF NOT EXISTS ix_itens_curso ON itens(curso_id, seq);
     CREATE INDEX IF NOT EXISTS ix_itens_pid ON itens(pid);
+    CREATE TABLE IF NOT EXISTS progresso(pid TEXT PRIMARY KEY, pos REAL DEFAULT 0, dur REAL DEFAULT 0,
+        feito INT DEFAULT 0, atualizado REAL);
     """)
     c.commit()
 
@@ -198,11 +201,12 @@ def item_de(r):
     """Transforma uma linha do banco em um dicionário de item."""
     d = {"id": r["id"], "titulo": r["titulo"], "tipo": r["tipo"], "mp4": r["mp4"], "md": r["md"], "html": r["html"],
          "vtts": json.loads(r["vtts"] or "[]"), "pasta": r["apasta"], "curso_id": r["curso_id"], "pid": r["pid"], "seq": r["seq"]}
+    d.update(pos=r["ppos"] or 0, dur=r["pdur"] or 0, feito=bool(r["pfeito"]))
     return d
 
 
-SQL_PROG = ""
-CAMPOS_PROG = ""
+SQL_PROG = "LEFT JOIN progresso p ON p.pid=i.pid"
+CAMPOS_PROG = ", p.pos AS ppos, p.dur AS pdur, p.feito AS pfeito"
 
 
 def listar_cursos():
@@ -238,6 +242,27 @@ def obter_item(iid):
     return dict(d, curso=r["curso"], anterior=ant["id"] if ant else None, proximo=prox["id"] if prox else None)
 
 
+
+# =====================================================================
+# 3) PROGRESSO: onde você parou
+# =====================================================================
+def salvar_progresso(iid, pos=None, dur=None, feito=None):
+    it = obter_item(iid)
+    if not it:
+        return False
+    c = db()
+    if feito is not None:                                     # botão "marcar como concluída"
+        c.execute("""INSERT INTO progresso(pid,pos,dur,feito,atualizado) VALUES(?,?,?,?,?) ON CONFLICT(pid) DO UPDATE SET
+            feito=excluded.feito, atualizado=excluded.atualizado""", (it["pid"], 0, 0, 1 if feito else 0, time.time()))
+    else:
+        pos, dur = float(pos or 0), float(dur or 0)
+        ja = c.execute("SELECT feito FROM progresso WHERE pid=?", (it["pid"],)).fetchone()
+        terminou = bool(ja and ja["feito"]) or (dur > 0 and pos / dur >= LIMITE_FEITO)
+        c.execute("""INSERT INTO progresso(pid,pos,dur,feito,atualizado) VALUES(?,?,?,?,?) ON CONFLICT(pid) DO UPDATE SET
+            pos=excluded.pos, dur=excluded.dur, feito=excluded.feito, atualizado=excluded.atualizado""",
+                  (it["pid"], pos, dur, 1 if terminou else 0, time.time()))
+    c.commit()
+    return True
 
 
 # =====================================================================
@@ -298,6 +323,7 @@ def pagina_inicio():
 
 def linha_item(it):
     marca = ""
+    marca = "✔ " if it["feito"] else ("▶ " if it["pos"] > 5 else "")
     titulo = f'<a href="/aula/{it["id"]}">{esc(it["titulo"])}</a>'
     return f'<li class="{"feito" if it.get("feito") else ""}">{marca}{titulo} <span class="mudo">{esc(it["tipo"])}</span></li>'
 
@@ -312,6 +338,27 @@ def pagina_curso(cid):
     return pagina(cu["nome"], corpo)
 
 
+SCRIPT_PROGRESSO = """<script>
+const ID = @ID@, INICIO = @POS@;
+const v = document.querySelector('video');
+const params = new URLSearchParams(location.search);
+function salvar() {
+  if (!v || !isFinite(v.duration)) return;
+  fetch('/api/progresso', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+    body: JSON.stringify({ id: ID, pos: v.currentTime, dur: v.duration }) });
+}
+if (v) {
+  v.addEventListener('loadedmetadata', () => {
+    const t = parseFloat(params.get('t'));
+    if (t >= 0) v.currentTime = t;                                          // veio de um link de anotação
+    else if (INICIO > 5 && INICIO < v.duration - 5) v.currentTime = INICIO;   // retoma de onde parou
+  });
+  setInterval(() => { if (!v.paused) salvar(); }, 5000);
+  v.addEventListener('pause', salvar);
+  v.addEventListener('ended', salvar);
+  window.addEventListener('pagehide', salvar);
+}
+</script>"""
 
 
 def pagina_item(iid):
@@ -338,6 +385,10 @@ def pagina_item(iid):
         nav += f'<a href="/aula/{it["proximo"]}">Próxima →</a>'
     corpo += f"<p>{nav}</p>"
     scripts = ""
+    novo = "0" if it["feito"] else "1"
+    rotulo = "Desmarcar como concluída" if it["feito"] else "Marcar como concluída"
+    corpo += f'<form method="post" action="/aula/{iid}/feito"><input type="hidden" name="feito" value="{novo}"><button>{rotulo}</button></form>'
+    scripts += SCRIPT_PROGRESSO.replace("@ID@", str(iid)).replace("@POS@", str(it["pos"]))
     return pagina(it["titulo"], corpo, scripts)
 
 
@@ -433,6 +484,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(p) if p else self.nao_achei()
             if partes[0] == "media":
                 return self.midia(partes)
+            self.nao_achei()
+        except Exception as e:  # noqa
+            self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
+
+    def corpo_form(self):
+        tam = int(self.headers.get("Content-Length") or 0)
+        bruto = self.rfile.read(tam).decode("utf-8", errors="replace") if tam else ""
+        if "json" in (self.headers.get("Content-Type") or ""):
+            return json.loads(bruto or "{}")
+        return {k: v[0] for k, v in parse_qs(bruto).items()}
+
+    def do_POST(self):
+        partes = [p for p in unquote(urlparse(self.path).path).split("/") if p]
+        try:
+            dados = self.corpo_form()
+            if partes == ["api", "progresso"]:
+                salvar_progresso(int(dados["id"]), dados.get("pos"), dados.get("dur"))
+                return self.enviar("{}", "application/json")
+            if len(partes) == 3 and partes[0] == "aula" and partes[2] == "feito":
+                salvar_progresso(int(partes[1]), feito=dados.get("feito") == "1")
+                return self.redirecionar(f"/aula/{partes[1]}")
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
