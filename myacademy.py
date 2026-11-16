@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - salva onde você parou em cada vídeo.
+"""MyAcademy - botão de continuar e barras de progresso.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -210,7 +210,7 @@ CAMPOS_PROG = ", p.pos AS ppos, p.dur AS pdur, p.feito AS pfeito"
 
 
 def listar_cursos():
-    fracao = "0"
+    fracao = "SUM(CASE WHEN p.feito=1 THEN 1.0 WHEN p.dur>0 THEN MIN(p.pos/p.dur,0.99) ELSE 0 END)"
     sql = f"""SELECT cu.id, cu.nome, cu.lib_id, COUNT(i.id) AS n, {fracao} AS feito
         FROM cursos cu JOIN itens i ON i.curso_id=cu.id {SQL_PROG} GROUP BY cu.id ORDER BY cu.lib_id, cu.ord"""
     return [{"id": r["id"], "nome": r["nome"], "n": r["n"], "lib_id": r["lib_id"],
@@ -265,6 +265,21 @@ def salvar_progresso(iid, pos=None, dur=None, feito=None):
     return True
 
 
+def continuar():
+    """O item em que você parou por último (ou o próximo, se aquele já foi concluído)."""
+    r = db().execute("""SELECT i.id, i.curso_id, i.seq, p.feito FROM progresso p JOIN itens i ON i.pid=p.pid
+        ORDER BY p.atualizado DESC LIMIT 1""").fetchone()
+    if not r:
+        return None
+    iid = r["id"]
+    if r["feito"]:
+        prox = db().execute("SELECT id FROM itens WHERE curso_id=? AND seq>? ORDER BY seq LIMIT 1", (r["curso_id"], r["seq"])).fetchone()
+        if not prox:
+            return None
+        iid = prox["id"]
+    return obter_item(iid)
+
+
 # =====================================================================
 # SERVIDOR WEB
 # =====================================================================
@@ -308,15 +323,23 @@ def pagina(titulo, corpo, extra=""):
 </html>"""
 
 
+def barra(pct):
+    return f'<progress value="{pct}" max="100"></progress> {pct:.0f}%'
+
+
 def pagina_inicio():
     cursos = listar_cursos()
     corpo = "<h1>Seus cursos</h1>"
+    c = continuar()
+    if c:
+        corpo += (f'<section class="continuar"><h2>Continuar de onde parou</h2>'
+                  f'<p><a href="/aula/{c["id"]}">{esc(c["titulo"])}</a> <span class="mudo">({esc(c["curso"])})</span></p></section>')
     if not cursos:
         corpo += "<p>Nenhum curso encontrado. Confira a pasta informada.</p>"
     itens = ""
     for c in cursos:
         off = ""
-        extra = ""
+        extra = " " + barra(c["pct"])
         itens += f'<li class="cartao"><a href="/curso/{c["id"]}">{esc(c["nome"])}</a> <span class="mudo">{c["n"]} etapas</span>{extra}{off}</li>\n'
     return pagina("Início", corpo + f'<ul class="cursos">{itens}</ul>')
 
@@ -333,6 +356,9 @@ def pagina_curso(cid):
     if not cu:
         return None
     corpo = f'<p><a href="/">Início</a></p><h1>{esc(cu["nome"])}</h1>'
+    todos = [i for a in cu["aulas"] for i in a["itens"]]
+    fr = sum(1 if i["feito"] else (min(i["pos"] / i["dur"], 0.99) if i["dur"] else 0) for i in todos)
+    corpo += f"<p>{barra(100 * fr / len(todos) if todos else 0)}</p>"
     for a in cu["aulas"]:
         corpo += f'<h2>{esc(a["nome"])}</h2><ol>' + "".join(linha_item(i) for i in a["itens"]) + "</ol>"
     return pagina(cu["nome"], corpo)
