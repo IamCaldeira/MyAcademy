@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - agrupa as aulas em módulos.
+"""MyAcademy - anotações presas ao instante do vídeo.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -167,6 +167,8 @@ def iniciar_db():
     CREATE INDEX IF NOT EXISTS ix_itens_pid ON itens(pid);
     CREATE TABLE IF NOT EXISTS progresso(pid TEXT PRIMARY KEY, pos REAL DEFAULT 0, dur REAL DEFAULT 0,
         feito INT DEFAULT 0, atualizado REAL);
+    CREATE TABLE IF NOT EXISTS notas(id INTEGER PRIMARY KEY, pid TEXT, t REAL, texto TEXT, texto_norm TEXT, criado REAL);
+    CREATE INDEX IF NOT EXISTS ix_notas_pid ON notas(pid);
     """)
     c.commit()
 
@@ -291,6 +293,13 @@ def continuar():
 
 
 # =====================================================================
+# 4) ANOTAÇÕES
+# =====================================================================
+def notas_do_item(pid):
+    return db().execute("SELECT * FROM notas WHERE pid=? ORDER BY (t IS NULL), t, criado", (pid,)).fetchall()
+
+
+# =====================================================================
 # SERVIDOR WEB
 # =====================================================================
 def esc(texto):
@@ -311,6 +320,7 @@ def pagina(titulo, corpo, extra=""):
     """Moldura comum de todas as páginas."""
     marca = '<a href="/"><strong>MyAcademy</strong></a>'
     menu = '<a href="/">Início</a>'
+    menu += ' <a href="/notas">Anotações</a>'
     busca = ""
     return f"""<!doctype html>
 <html lang="pt-BR">
@@ -409,6 +419,13 @@ if (v) {
   window.addEventListener('pagehide', salvar);
 }
 </script>"""
+SCRIPT_NOTA = """<script>
+// ao anotar, guarda o instante exato do vídeo
+document.getElementById('form-nota').addEventListener('submit', () => {
+  const v = document.querySelector('video');
+  document.getElementById('campo-t').value = v && isFinite(v.currentTime) ? v.currentTime : '';
+});
+</script>"""
 
 
 def pagina_item(iid):
@@ -439,7 +456,32 @@ def pagina_item(iid):
     rotulo = "Desmarcar como concluída" if it["feito"] else "Marcar como concluída"
     corpo += f'<form method="post" action="/aula/{iid}/feito"><input type="hidden" name="feito" value="{novo}"><button>{rotulo}</button></form>'
     scripts += SCRIPT_PROGRESSO.replace("@ID@", str(iid)).replace("@POS@", str(it["pos"]))
+    corpo += '<section class="notas"><h2>Anotações</h2>'
+    corpo += (f'<form id="form-nota" method="post" action="/notas/nova"><input type="hidden" name="id" value="{iid}">'
+              '<input type="hidden" name="t" id="campo-t"><textarea name="texto" rows="3" cols="60" required placeholder="Escreva sua anotação..."></textarea><br>'
+              '<button>Salvar anotação (no instante atual do vídeo)</button></form>')
+    for n in notas_do_item(it["pid"]):
+        quando = f'<a href="/aula/{iid}?t={int(n["t"])}">{mmss(n["t"])}</a> ' if n["t"] is not None else ""
+        corpo += (f'<div class="nota">{quando}{esc(n["texto"])} '
+                  f'<form method="post" action="/notas/remover" style="display:inline"><input type="hidden" name="id" value="{n["id"]}">'
+                  f'<input type="hidden" name="volta" value="/aula/{iid}"><button>apagar</button></form></div>')
+    corpo += "</section>"
+    scripts += SCRIPT_NOTA
     return pagina(it["titulo"], corpo, scripts)
+
+
+def pagina_notas():
+    corpo = "<h1>Suas anotações</h1>"
+    linhas = db().execute("""SELECT n.*, i.id AS item_id, i.titulo, cu.nome AS curso FROM notas n
+        JOIN (SELECT pid, MIN(id) AS id FROM itens GROUP BY pid) u ON u.pid=n.pid JOIN itens i ON i.id=u.id
+        JOIN cursos cu ON cu.id=i.curso_id ORDER BY n.criado DESC""").fetchall()
+    if not linhas:
+        corpo += "<p>Você ainda não escreveu anotações. Abra uma aula e use o campo de anotações.</p>"
+    for n in linhas:
+        link = f'/aula/{n["item_id"]}' + (f'?t={int(n["t"])}' if n["t"] is not None else "")
+        corpo += (f'<div class="nota"><a href="{link}">{esc(n["curso"])} / {esc(n["titulo"])}'
+                  f'{" (" + mmss(n["t"]) + ")" if n["t"] is not None else ""}</a><br>{esc(n["texto"])}</div>')
+    return pagina("Anotações", corpo)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -534,6 +576,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(p) if p else self.nao_achei()
             if partes[0] == "media":
                 return self.midia(partes)
+            if partes[0] == "notas":
+                return self.enviar(pagina_notas())
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -555,6 +599,20 @@ class Handler(BaseHTTPRequestHandler):
             if len(partes) == 3 and partes[0] == "aula" and partes[2] == "feito":
                 salvar_progresso(int(partes[1]), feito=dados.get("feito") == "1")
                 return self.redirecionar(f"/aula/{partes[1]}")
+            if partes == ["notas", "nova"]:
+                it = obter_item(int(dados["id"]))
+                texto = (dados.get("texto") or "").strip()[:5000]
+                if it and texto:
+                    t = float(dados["t"]) if dados.get("t") not in (None, "") else None
+                    db().execute("INSERT INTO notas(pid,t,texto,texto_norm,criado) VALUES(?,?,?,?,?)",
+                                 (it["pid"], t, texto, str.lower(texto), time.time()))
+                    db().commit()
+                return self.redirecionar(f"/aula/{dados['id']}")
+            if partes == ["notas", "remover"]:
+                db().execute("DELETE FROM notas WHERE id=?", (int(dados["id"]),))
+                db().commit()
+                volta = dados.get("volta") or "/notas"
+                return self.redirecionar(volta if volta.startswith("/") and not volta.startswith("//") else "/notas")
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
