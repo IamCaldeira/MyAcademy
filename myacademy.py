@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - botão de continuar e barras de progresso.
+"""MyAcademy - agrupa as aulas em módulos.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -84,7 +84,9 @@ def nomes_do_item(item):
 
 
 def ler_curso(pasta, nome, raiz):
-    """Lê uma pasta de curso: cada pasta com arquivos dentro vira uma aula."""
+    """Lê uma pasta de curso: cada pasta com arquivos dentro vira uma aula.
+    Se o curso tem pastas dentro de pastas, a pasta de primeiro nível vira um MÓDULO.
+    """
     achados = []
     for dirpath, dirnames, filenames in os.walk(pasta):
         dirnames[:] = sorted((d for d in dirnames if not d.startswith(".")), key=chave_natural)
@@ -97,11 +99,19 @@ def ler_curso(pasta, nome, raiz):
         rel = os.path.relpath(dirpath, pasta)
         return [] if rel == "." else rel.split(os.sep)
 
+    modulos = {partes_de(d)[0] for d, _ in achados if len(partes_de(d)) >= 2}   # pastas de 1º nível que têm pastas dentro
     aulas = []
     for dirpath, arqs in achados:
         partes = partes_de(dirpath)
         grupo = ""
-        rotulo = " / ".join(limpar_nome(p) for p in partes) or "Aulas"
+        if len(partes) >= 2:
+            grupo, rotulo = limpar_nome(partes[0]), " / ".join(limpar_nome(p) for p in partes[1:])
+        elif len(partes) == 1 and partes[0] in modulos:
+            grupo, rotulo = limpar_nome(partes[0]), "Aulas do módulo"
+        elif len(partes) == 1:
+            grupo, rotulo = ("Outras aulas" if modulos else ""), limpar_nome(partes[0])
+        else:
+            grupo, rotulo = ("Outras aulas" if modulos else ""), "Aulas"
         itens = agrupar_itens(arqs)
         for item in itens:
             item["pasta"] = dirpath
@@ -359,8 +369,22 @@ def pagina_curso(cid):
     todos = [i for a in cu["aulas"] for i in a["itens"]]
     fr = sum(1 if i["feito"] else (min(i["pos"] / i["dur"], 0.99) if i["dur"] else 0) for i in todos)
     corpo += f"<p>{barra(100 * fr / len(todos) if todos else 0)}</p>"
+    # junta as aulas seguidas do mesmo módulo
+    blocos = []
     for a in cu["aulas"]:
-        corpo += f'<h2>{esc(a["nome"])}</h2><ol>' + "".join(linha_item(i) for i in a["itens"]) + "</ol>"
+        if not blocos or blocos[-1][0] != a["grupo"]:
+            blocos.append((a["grupo"], []))
+        blocos[-1][1].append(a)
+    for grupo, aulas in blocos:
+        html_aulas = ""
+        for a in aulas:
+            html_aulas += f'<h3>{esc(a["nome"])}</h3><ol>' + "".join(linha_item(i) for i in a["itens"]) + "</ol>"
+        if grupo:
+            itens = [i for a in aulas for i in a["itens"]]
+            feitos = sum(1 for i in itens if i["feito"])
+            corpo += f'<details open><summary><strong>{esc(grupo)}</strong> <span class="mudo">{feitos}/{len(itens)} etapas</span></summary>{html_aulas}</details>'
+        else:
+            corpo += html_aulas
     return pagina(cu["nome"], corpo)
 
 
