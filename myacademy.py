@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - anotações presas ao instante do vídeo.
+"""MyAcademy - registra tempo de estudo, metas e sequência de dias.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import hashlib
 import sqlite3
 import threading
+import datetime
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 
@@ -26,6 +27,7 @@ EXTS = VIDEO | ATIVIDADE | {".md", ".vtt"}
 TIPOS_MIDIA = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".vtt": "text/vtt; charset=utf-8",
                ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"}
 LIMITE_FEITO = 0.92   # assistiu 92% do vídeo? Conta como concluído.
+LIM_DIA = 300         # um "dia de estudo" tem pelo menos 5 minutos
 
 
 # =====================================================================
@@ -169,6 +171,8 @@ def iniciar_db():
         feito INT DEFAULT 0, atualizado REAL);
     CREATE TABLE IF NOT EXISTS notas(id INTEGER PRIMARY KEY, pid TEXT, t REAL, texto TEXT, texto_norm TEXT, criado REAL);
     CREATE INDEX IF NOT EXISTS ix_notas_pid ON notas(pid);
+    CREATE TABLE IF NOT EXISTS estudo(dia TEXT, pid TEXT, seg REAL DEFAULT 0, PRIMARY KEY(dia, pid));
+    CREATE TABLE IF NOT EXISTS config(chave TEXT PRIMARY KEY, valor TEXT);
     """)
     c.commit()
 
@@ -300,6 +304,35 @@ def notas_do_item(pid):
 
 
 # =====================================================================
+# 5) TEMPO DE ESTUDO E METAS
+# =====================================================================
+def config_get(chave, padrao):
+    r = db().execute("SELECT valor FROM config WHERE chave=?", (chave,)).fetchone()
+    return r["valor"] if r else padrao
+
+
+def config_set(chave, valor):
+    db().execute("INSERT INTO config(chave,valor) VALUES(?,?) ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor", (chave, str(valor)))
+    db().commit()
+
+
+def estudo_por_dia():
+    return {r["dia"]: r["seg"] for r in db().execute("SELECT dia, SUM(seg) AS seg FROM estudo GROUP BY dia")}
+
+
+def sequencia(mapa):
+    """Quantos dias seguidos você estudou (hoje conta se já passou de 5 minutos)."""
+    dia = datetime.date.today()
+    if mapa.get(dia.isoformat(), 0) < LIM_DIA:
+        dia -= datetime.timedelta(days=1)
+    n = 0
+    while mapa.get(dia.isoformat(), 0) >= LIM_DIA:
+        n += 1
+        dia -= datetime.timedelta(days=1)
+    return n
+
+
+# =====================================================================
 # SERVIDOR WEB
 # =====================================================================
 def esc(texto):
@@ -321,6 +354,7 @@ def pagina(titulo, corpo, extra=""):
     marca = '<a href="/"><strong>MyAcademy</strong></a>'
     menu = '<a href="/">Início</a>'
     menu += ' <a href="/notas">Anotações</a>'
+    menu += ' <a href="/estudo">Estudo</a>'
     busca = ""
     return f"""<!doctype html>
 <html lang="pt-BR">
@@ -350,6 +384,9 @@ def barra(pct):
 def pagina_inicio():
     cursos = listar_cursos()
     corpo = "<h1>Seus cursos</h1>"
+    meta_seg = int(config_get("meta_min", "30")) * 60
+    hoje = estudo_por_dia().get(datetime.date.today().isoformat(), 0)
+    corpo += f'<p>Hoje: {int(hoje // 60)} de {meta_seg // 60} min <progress value="{min(hoje, meta_seg)}" max="{meta_seg}"></progress></p>'
     c = continuar()
     if c:
         corpo += (f'<section class="continuar"><h2>Continuar de onde parou</h2>'
@@ -419,6 +456,20 @@ if (v) {
   window.addEventListener('pagehide', salvar);
 }
 </script>"""
+SCRIPT_ESTUDO = """<script>
+// conta os segundos em que você realmente estudou e avisa o servidor a cada 15 s
+(function () {
+  const v = document.querySelector('video');
+  let acum = 0;
+  function enviar() {
+    if (acum < 1) return;
+    const seg = Math.min(acum, 30); acum = 0;
+    fetch('/api/estudo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true, body: JSON.stringify({ id: @ID@, seg: seg }) });
+  }
+  setInterval(() => { if (v ? !v.paused : !document.hidden) acum += 1; if (acum >= 15) enviar(); }, 1000);
+  window.addEventListener('pagehide', enviar);
+})();
+</script>"""
 SCRIPT_NOTA = """<script>
 // ao anotar, guarda o instante exato do vídeo
 document.getElementById('form-nota').addEventListener('submit', () => {
@@ -467,6 +518,7 @@ def pagina_item(iid):
                   f'<input type="hidden" name="volta" value="/aula/{iid}"><button>apagar</button></form></div>')
     corpo += "</section>"
     scripts += SCRIPT_NOTA
+    scripts += SCRIPT_ESTUDO.replace("@ID@", str(iid))
     return pagina(it["titulo"], corpo, scripts)
 
 
@@ -482,6 +534,26 @@ def pagina_notas():
         corpo += (f'<div class="nota"><a href="{link}">{esc(n["curso"])} / {esc(n["titulo"])}'
                   f'{" (" + mmss(n["t"]) + ")" if n["t"] is not None else ""}</a><br>{esc(n["texto"])}</div>')
     return pagina("Anotações", corpo)
+
+
+def pagina_estudo():
+    mapa = estudo_por_dia()
+    meta_min = int(config_get("meta_min", "30"))
+    hoje = datetime.date.today()
+    seg_hoje = mapa.get(hoje.isoformat(), 0)
+    corpo = "<h1>Tempo de estudo</h1>"
+    corpo += f"<p>Hoje: <strong>{fmt_min(seg_hoje)}</strong> de {meta_min} min <progress value=\"{min(seg_hoje, meta_min * 60)}\" max=\"{meta_min * 60}\"></progress></p>"
+    corpo += f"<p>Dias seguidos estudando: <strong>{sequencia(mapa)}</strong></p>"
+    corpo += f"<p>Total estudado: <strong>{fmt_min(sum(mapa.values()))}</strong></p>"
+    corpo += "<h2>Últimos 14 dias</h2><table><tr><th>Dia</th><th>Tempo</th><th>Meta</th></tr>"
+    for k in range(14):
+        d = hoje - datetime.timedelta(days=k)
+        s = mapa.get(d.isoformat(), 0)
+        corpo += f'<tr><td>{d.strftime("%d/%m")}</td><td>{fmt_min(s)}</td><td>{"✔" if s >= meta_min * 60 else ""}</td></tr>'
+    corpo += "</table>"
+    corpo += (f'<h2>Meta diária</h2><form method="post" action="/estudo/meta"><label>Minutos por dia: '
+              f'<input type="number" name="meta_min" min="5" max="600" value="{meta_min}"></label> <button>Salvar</button></form>')
+    return pagina("Estudo", corpo)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -578,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.midia(partes)
             if partes[0] == "notas":
                 return self.enviar(pagina_notas())
+            if partes[0] == "estudo":
+                return self.enviar(pagina_estudo())
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -613,6 +687,17 @@ class Handler(BaseHTTPRequestHandler):
                 db().commit()
                 volta = dados.get("volta") or "/notas"
                 return self.redirecionar(volta if volta.startswith("/") and not volta.startswith("//") else "/notas")
+            if partes == ["api", "estudo"]:
+                it = obter_item(int(dados["id"]))
+                seg = max(0.0, min(float(dados.get("seg") or 0), 30.0))
+                if it and seg:
+                    db().execute("""INSERT INTO estudo(dia,pid,seg) VALUES(?,?,?) ON CONFLICT(dia,pid) DO UPDATE SET seg=seg+excluded.seg""",
+                                 (datetime.date.today().isoformat(), it["pid"], seg))
+                    db().commit()
+                return self.enviar("{}", "application/json")
+            if partes == ["estudo", "meta"]:
+                config_set("meta_min", max(5, min(int(dados.get("meta_min") or 30), 600)))
+                return self.redirecionar("/estudo")
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
