@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - registra tempo de estudo, metas e sequência de dias.
+"""MyAcademy - busca em cursos, aulas, textos e anotações.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -17,6 +17,7 @@ import hashlib
 import sqlite3
 import threading
 import datetime
+import unicodedata
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 
@@ -177,6 +178,25 @@ def iniciar_db():
     c.commit()
 
 
+def norm(texto):
+    """Minúsculas e sem acento: "Introdução" vira "introducao" (busca fica mais esperta)."""
+    texto = unicodedata.normalize("NFKD", texto or "")
+    return "".join(ch for ch in texto if not unicodedata.combining(ch)).lower()
+
+
+def texto_do_item(item):
+    """Texto para a busca: o .md da aula e a primeira legenda."""
+    partes = []
+    try:
+        if item.get("md"):
+            with open(os.path.join(item["pasta"], item["md"]), encoding="utf-8", errors="replace") as f:
+                partes.append(f.read(20000))
+        if item["vtts"]:
+            with open(os.path.join(item["pasta"], item["vtts"][0][1]), encoding="utf-8", errors="replace") as f:
+                partes += [l for l in f.read(60000).splitlines() if l.strip() and "-->" not in l and not l.startswith("WEBVTT")]
+    except OSError:
+        pass
+    return norm(" ".join(partes))
 
 
 def gravar_biblioteca(lib_id, cursos):
@@ -200,7 +220,7 @@ def gravar_biblioteca(lib_id, cursos):
                 # "pid" identifica o conteúdo (não o caminho): se você mover a pasta, o progresso continua valendo
                 pid = hashlib.sha1(f"{a['nome']}|{it['base']}|{total_aula}|{it['tam']}".encode()).hexdigest()[:16]
                 vtts = json.dumps(it["vtts"])
-                conteudo = ""
+                conteudo = texto_do_item(dict(it, vtts=it["vtts"]))
                 c.execute("""INSERT INTO itens(chave,pid,curso_id,aula_id,seq,titulo,titulo_norm,tipo,mp4,md,html,vtts,tam,conteudo_norm,visto)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chave) DO UPDATE SET pid=excluded.pid,curso_id=excluded.curso_id,
                     aula_id=excluded.aula_id,seq=excluded.seq,titulo=excluded.titulo,titulo_norm=excluded.titulo_norm,tipo=excluded.tipo,
@@ -355,7 +375,7 @@ def pagina(titulo, corpo, extra=""):
     menu = '<a href="/">Início</a>'
     menu += ' <a href="/notas">Anotações</a>'
     menu += ' <a href="/estudo">Estudo</a>'
-    busca = ""
+    busca = '<form action="/busca" method="get"><input type="search" name="q" placeholder="Buscar cursos, aulas e anotações"> <button>Buscar</button></form>'
     return f"""<!doctype html>
 <html lang="pt-BR">
 <head>
@@ -556,6 +576,37 @@ def pagina_estudo():
     return pagina("Estudo", corpo)
 
 
+def pagina_busca(q):
+    tokens = [t for t in re.findall(r"\w+", norm(q))]
+    corpo = f"<h1>Busca</h1>"
+    if not tokens:
+        return pagina("Busca", corpo + "<p>Digite algo para buscar.</p>")
+    def cond(coluna):
+        return " AND ".join(f"{coluna} LIKE ?" for _ in tokens), tuple(f"%{t}%" for t in tokens)
+    c = db()
+    sql, par = cond("cu.nome_norm")
+    cursos = c.execute(f"SELECT cu.id, cu.nome FROM cursos cu WHERE {sql} LIMIT 20", par).fetchall()
+    sql, par = cond("i.titulo_norm")
+    aulas = c.execute(f"SELECT i.id, i.titulo, cu.nome AS curso FROM itens i JOIN cursos cu ON cu.id=i.curso_id WHERE {sql} LIMIT 30", par).fetchall()
+    sql, par = cond("i.conteudo_norm")
+    textos = c.execute(f"SELECT i.id, i.titulo, cu.nome AS curso FROM itens i JOIN cursos cu ON cu.id=i.curso_id WHERE {sql} LIMIT 30", par).fetchall()
+    sql, par = cond("n.texto_norm")
+    notas = c.execute(f"""SELECT n.t, n.texto, i.id AS item_id, i.titulo FROM notas n JOIN (SELECT pid, MIN(id) AS id FROM itens GROUP BY pid) u ON u.pid=n.pid
+        JOIN itens i ON i.id=u.id WHERE {sql} LIMIT 30""", par).fetchall()
+    if not (cursos or aulas or textos or notas):
+        corpo += f"<p>Nada encontrado para “{esc(q)}”.</p>"
+    if cursos:
+        corpo += "<h2>Cursos</h2><ul>" + "".join(f'<li><a href="/curso/{r["id"]}">{esc(r["nome"])}</a></li>' for r in cursos) + "</ul>"
+    if aulas:
+        corpo += "<h2>Aulas</h2><ul>" + "".join(f'<li><a href="/aula/{r["id"]}">{esc(r["titulo"])}</a> <span class="mudo">{esc(r["curso"])}</span></li>' for r in aulas) + "</ul>"
+    if textos:
+        corpo += "<h2>No texto ou na legenda</h2><ul>" + "".join(f'<li><a href="/aula/{r["id"]}">{esc(r["titulo"])}</a> <span class="mudo">{esc(r["curso"])}</span></li>' for r in textos) + "</ul>"
+    if notas:
+        corpo += "<h2>Anotações</h2><ul>" + "".join(
+            f'<li><a href="/aula/{r["item_id"]}{"?t=" + str(int(r["t"])) if r["t"] is not None else ""}">{esc(r["titulo"])}</a>: {esc(r["texto"])}</li>' for r in notas) + "</ul>"
+    return pagina("Busca: " + q, corpo)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):          # silencia o log de cada requisição
         pass
@@ -652,6 +703,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(pagina_notas())
             if partes[0] == "estudo":
                 return self.enviar(pagina_estudo())
+            if partes[0] == "busca":
+                return self.enviar(pagina_busca((qs.get("q") or [""])[0]))
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -679,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
                 if it and texto:
                     t = float(dados["t"]) if dados.get("t") not in (None, "") else None
                     db().execute("INSERT INTO notas(pid,t,texto,texto_norm,criado) VALUES(?,?,?,?,?)",
-                                 (it["pid"], t, texto, str.lower(texto), time.time()))
+                                 (it["pid"], t, texto, norm(texto), time.time()))
                     db().commit()
                 return self.redirecionar(f"/aula/{dados['id']}")
             if partes == ["notas", "remover"]:
