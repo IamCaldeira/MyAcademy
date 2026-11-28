@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - busca em cursos, aulas, textos e anotações.
+"""MyAcademy - cadastra várias pastas, com dois modos de leitura.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -125,9 +125,11 @@ def ler_curso(pasta, nome, raiz):
 
 def ler_biblioteca(pasta, modo="cursos"):
     """Devolve a lista de cursos de uma pasta.
-    Cada subpasta é um curso.
+    modo "cursos": cada subpasta é um curso.  modo "curso": a própria pasta já é o curso.
     """
     pasta = os.path.abspath(pasta)
+    if modo == "curso":
+        return [ler_curso(pasta, os.path.basename(pasta) or pasta, pasta)]
     cursos = []
     for sub in sorted(os.listdir(pasta), key=chave_natural):
         caminho = os.path.join(pasta, sub)
@@ -174,6 +176,7 @@ def iniciar_db():
     CREATE INDEX IF NOT EXISTS ix_notas_pid ON notas(pid);
     CREATE TABLE IF NOT EXISTS estudo(dia TEXT, pid TEXT, seg REAL DEFAULT 0, PRIMARY KEY(dia, pid));
     CREATE TABLE IF NOT EXISTS config(chave TEXT PRIMARY KEY, valor TEXT);
+    CREATE TABLE IF NOT EXISTS bibliotecas(id INTEGER PRIMARY KEY, nome TEXT, pasta TEXT UNIQUE, modo TEXT DEFAULT 'cursos');
     """)
     c.commit()
 
@@ -353,6 +356,58 @@ def sequencia(mapa):
 
 
 # =====================================================================
+# 6) VÁRIAS PASTAS (discos diferentes) E MODOS DE LEITURA
+# =====================================================================
+ESTADO = {"ativo": False, "msg": ""}
+_trava = threading.Lock()
+
+
+def escanear(lib_id):
+    """Lê uma pasta cadastrada. Roda em uma thread para não travar o site."""
+    def trabalho():
+        with _trava:
+            ESTADO.update(ativo=True, msg="Lendo as pastas...")
+            try:
+                lib = db().execute("SELECT * FROM bibliotecas WHERE id=?", (lib_id,)).fetchone()
+                if lib and os.path.isdir(lib["pasta"]):
+                    gravar_biblioteca(lib_id, ler_biblioteca(lib["pasta"], lib["modo"]))
+            except Exception as e:  # noqa
+                ESTADO["msg"] = f"Erro: {e}"
+            finally:
+                ESTADO["ativo"] = False
+                db().close()
+                _local.c = None
+    threading.Thread(target=trabalho, daemon=True).start()
+
+
+def adicionar_biblioteca(pasta, nome="", modo="cursos"):
+    pasta = os.path.abspath(os.path.expanduser((pasta or "").strip().strip('"')))
+    if not os.path.isdir(pasta):
+        return None, "Essa pasta não existe. Confira o caminho."
+    modo = modo if modo in ("cursos", "curso") else "cursos"
+    c = db()
+    c.execute("INSERT OR IGNORE INTO bibliotecas(nome,pasta,modo) VALUES(?,?,?)", (nome or os.path.basename(pasta) or pasta, pasta, modo))
+    c.commit()
+    lib_id = c.execute("SELECT id FROM bibliotecas WHERE pasta=?", (pasta,)).fetchone()[0]
+    escanear(lib_id)
+    return lib_id, None
+
+
+def remover_biblioteca(lib_id):
+    c = db()
+    c.execute("DELETE FROM itens WHERE curso_id IN (SELECT id FROM cursos WHERE lib_id=?)", (lib_id,))
+    c.execute("DELETE FROM aulas WHERE curso_id IN (SELECT id FROM cursos WHERE lib_id=?)", (lib_id,))
+    c.execute("DELETE FROM cursos WHERE lib_id=?", (lib_id,))
+    c.execute("DELETE FROM bibliotecas WHERE id=?", (lib_id,))
+    c.commit()
+
+
+def bibliotecas_online():
+    """{id: a pasta existe agora?} - disco desconectado = False."""
+    return {r["id"]: os.path.isdir(r["pasta"]) for r in db().execute("SELECT id, pasta FROM bibliotecas")}
+
+
+# =====================================================================
 # SERVIDOR WEB
 # =====================================================================
 def esc(texto):
@@ -375,6 +430,7 @@ def pagina(titulo, corpo, extra=""):
     menu = '<a href="/">Início</a>'
     menu += ' <a href="/notas">Anotações</a>'
     menu += ' <a href="/estudo">Estudo</a>'
+    menu += ' <a href="/config">Configurações</a>'
     busca = '<form action="/busca" method="get"><input type="search" name="q" placeholder="Buscar cursos, aulas e anotações"> <button>Buscar</button></form>'
     return f"""<!doctype html>
 <html lang="pt-BR">
@@ -415,7 +471,7 @@ def pagina_inicio():
         corpo += "<p>Nenhum curso encontrado. Confira a pasta informada.</p>"
     itens = ""
     for c in cursos:
-        off = ""
+        off = "" if bibliotecas_online().get(c["lib_id"], True) else ' <span class="aviso">disco desconectado</span>'
         extra = " " + barra(c["pct"])
         itens += f'<li class="cartao"><a href="/curso/{c["id"]}">{esc(c["nome"])}</a> <span class="mudo">{c["n"]} etapas</span>{extra}{off}</li>\n'
     return pagina("Início", corpo + f'<ul class="cursos">{itens}</ul>')
@@ -607,6 +663,35 @@ def pagina_busca(q):
     return pagina("Busca: " + q, corpo)
 
 
+def pagina_config(aviso=""):
+    online = bibliotecas_online()
+    corpo = "<h1>Configurações</h1>"
+    if aviso:
+        corpo += f'<p class="aviso">{esc(aviso)}</p>'
+    corpo += "<h2>Pastas de cursos</h2>"
+    refresh = '<meta http-equiv="refresh" content="2">' if ESTADO["ativo"] else ""
+    if ESTADO["ativo"]:
+        corpo += f'<p>⏳ {esc(ESTADO["msg"])}</p>'
+    elif ESTADO["msg"].startswith("Erro"):
+        corpo += f'<p class="aviso">{esc(ESTADO["msg"])}</p>'
+    libs = db().execute("SELECT * FROM bibliotecas ORDER BY id").fetchall()
+    if not libs:
+        corpo += "<p>Nenhuma pasta cadastrada ainda.</p>"
+    for b in libs:
+        n = db().execute("SELECT COUNT(*) FROM cursos WHERE lib_id=?", (b["id"],)).fetchone()[0]
+        modo = "esta pasta já é o curso" if b["modo"] == "curso" else "cada subpasta é um curso"
+        estado = f"{n} cursos" if online.get(b["id"]) else "pasta não encontrada (disco desconectado?) - o progresso continua guardado"
+        corpo += (f'<div class="cartao"><strong>{esc(b["nome"])}</strong><br><span class="mudo">{esc(b["pasta"])} - {modo} - {estado}</span><br>'
+                  f'<form method="post" action="/config/atualizar" style="display:inline"><input type="hidden" name="id" value="{b["id"]}"><button>Atualizar</button></form> '
+                  f'<form method="post" action="/config/remover" style="display:inline"><input type="hidden" name="id" value="{b["id"]}"><button>Remover</button></form></div>')
+    corpo += ('<h2>Adicionar pasta</h2><form method="post" action="/config/adicionar">'
+              '<p><label>Caminho: <input type="text" name="pasta" size="50" placeholder="Ex.: D:\\Cursos" required></label></p>'
+              '<p><label>Nome (opcional): <input type="text" name="nome"></label></p>'
+              '<p><label>Como ler esta pasta: <select name="modo"><option value="cursos">Cada subpasta é um curso</option>'
+              '<option value="curso">Esta pasta já é o curso</option></select></label></p><button>Adicionar</button></form>')
+    return pagina("Configurações", corpo, refresh)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):          # silencia o log de cada requisição
         pass
@@ -705,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(pagina_estudo())
             if partes[0] == "busca":
                 return self.enviar(pagina_busca((qs.get("q") or [""])[0]))
+            if partes[0] == "config":
+                return self.enviar(pagina_config())
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -751,6 +838,15 @@ class Handler(BaseHTTPRequestHandler):
             if partes == ["estudo", "meta"]:
                 config_set("meta_min", max(5, min(int(dados.get("meta_min") or 30), 600)))
                 return self.redirecionar("/estudo")
+            if partes == ["config", "adicionar"]:
+                lib_id, msg = adicionar_biblioteca(dados.get("pasta"), dados.get("nome"), dados.get("modo"))
+                return self.enviar(pagina_config(msg or "Pasta adicionada. Lendo..."))
+            if partes == ["config", "atualizar"]:
+                escanear(int(dados["id"]))
+                return self.redirecionar("/config")
+            if partes == ["config", "remover"]:
+                remover_biblioteca(int(dados["id"]))
+                return self.redirecionar("/config")
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -758,19 +854,18 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     ap = argparse.ArgumentParser(description="MyAcademy - biblioteca de estudos offline")
-    ap.add_argument("--pasta", help="pasta que contém seus cursos (cada subpasta é um curso)")
+    ap.add_argument("--pasta", help="cadastra uma pasta de cursos ao iniciar (cada subpasta é um curso)")
     ap.add_argument("--porta", type=int, default=8765)
     ap.add_argument("--nao-abrir", action="store_true", help="não abre o navegador sozinho")
     a = ap.parse_args()
 
     iniciar_db()
     if a.pasta:
-        if not os.path.isdir(a.pasta):
-            sys.exit("Essa pasta não existe: " + a.pasta)
-        print("Lendo as pastas...")
-        gravar_biblioteca(1, ler_biblioteca(a.pasta))
-    elif not db().execute("SELECT 1 FROM cursos").fetchone():
-        sys.exit("Use: python myacademy.py --pasta \"D:\\Cursos\"  (só na primeira vez)")
+        _, msg = adicionar_biblioteca(a.pasta)
+        if msg:
+            print("Aviso:", msg)
+    for b in db().execute("SELECT id FROM bibliotecas").fetchall():
+        escanear(b["id"])
 
     srv = None
     for porta in range(a.porta, a.porta + 10):         # se a porta estiver ocupada, tenta a próxima
