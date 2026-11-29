@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - visual com tema claro e escuro.
+"""MyAcademy - identidade visual no site e no terminal.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -426,10 +426,83 @@ def fmt_min(seg):
 
 # O visual fica no arquivo style.css, que deve estar na mesma pasta deste programa.
 
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><style>.t{fill:#030407}.b{fill:none;stroke:#1558c9;stroke-opacity:.45;stroke-width:4}.k{fill:none;stroke:#1558c9;stroke-width:24}.a{fill:none;stroke:#d4ff24;stroke-width:24;stroke-linecap:round;stroke-dasharray:343.8 477.5}.p{fill:#d4ff24;stroke:#d4ff24;stroke-width:10;stroke-linejoin:round}@media (prefers-color-scheme:light){.t{fill:#d4ff24}.b{stroke:#030407;stroke-opacity:.14}.k{stroke:#030407;stroke-opacity:.16}.a{stroke:#1558c9}.p{fill:#030407;stroke:#030407}}</style><rect class="t" width="256" height="256" rx="64"/><rect class="b" x="2" y="2" width="252" height="252" rx="62"/><circle class="k" cx="128" cy="128" r="76"/><circle class="a" cx="128" cy="128" r="76" transform="rotate(-90 128 128)"/><polygon class="p" points="113,101 113,155 155,128"/></svg>"""
+
+# ---------- banner do terminal (ASCII puro: funciona no cmd do Windows) ----------
+# A = arco de progresso, T = trilho, P = play
+BANNER_LOGO = [
+    "      TTTTTAAAAAA",
+    "    TTT         AAA",
+    "   TT             AA",
+    "  TT     PPP       AA",
+    "  AA     PPPPPP    AA",
+    "  AA     PPP       AA",
+    "   AA             AA",
+    "    AAA         AAA",
+    "      AAAAAAAAAAA",
+]
+BANNER_TEXTO = [
+    r" __  __          _                 _                      ",
+    r"|  \/  |_   _   / \   ___ __ _  __| | ___ _ __ ___  _   _ ",
+    r"| |\/| | | | | / _ \ / __/ _` |/ _` |/ _ \ '_ ` _ \| | | |",
+    r"| |  | | |_| |/ ___ \ (_| (_| | (_| |  __/ | | | | | |_| |",
+    r"|_|  |_|\__, /_/   \_\___\__,_|\__,_|\___|_| |_| |_|\__, |",
+    r"        |___/                                       |___/ ",
+]
+BANNER_CORTE = [14, 14, 14, 14, 13, 13]
+
+
+def _ativar_cores():
+    """True se o terminal aceita cores ANSI (Windows 10+ precisa habilitar)."""
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-11)
+        modo = ctypes.c_uint32()
+        if not k.GetConsoleMode(h, ctypes.byref(modo)):
+            return False
+        return bool(k.SetConsoleMode(h, modo.value | 0x0004))
+    except Exception:
+        return False
+
+
+def banner():
+    import shutil
+    cor = _ativar_cores()
+    c = lambda n, t: ("\x1b[%sm%s\x1b[0m" % (n, t)) if cor and t.strip() else t
+    arte = {"A": ("1;38;5;190", "@"), "T": ("38;5;26", "o"), "P": ("1;38;5;190", "#")}
+    logo = []
+    for ln in BANNER_LOGO:
+        logo.append("".join(c(*arte[ch]) if ch in arte else " " for ch in ln.ljust(23)))
+    texto = []
+    for ln, corte in zip(BANNER_TEXTO, BANNER_CORTE):
+        texto.append(c("1;97", ln[:corte]) + c("1;38;5;190", ln[corte:]))
+    try:
+        largura = shutil.get_terminal_size((100, 30)).columns
+    except Exception:
+        largura = 100
+    sub = c("38;5;110", "Biblioteca de estudos offline")
+    print()
+    if largura >= 88:
+        for i in range(9):
+            t = texto[i - 1] if 1 <= i <= 6 else (sub if i == 8 else "")
+            print("  " + logo[i] + "   " + t)
+    else:
+        for ln in logo:
+            print("  " + ln)
+        for ln in texto:
+            print(" " + ln)
+        print("  " + sub)
+    print()
+
 
 def pagina(titulo, corpo, extra=""):
     """Moldura comum de todas as páginas."""
-    marca = '<a href="/"><strong>MyAcademy</strong></a>'
+    marca = '<a href="/" class="marca"><svg width="28" height="28" viewBox="0 0 256 256" aria-hidden="true"><circle cx="128" cy="128" r="76" fill="none" stroke="#1558c9" stroke-width="24"/><circle cx="128" cy="128" r="76" fill="none" stroke="#d4ff24" stroke-width="24" stroke-linecap="round" stroke-dasharray="343.8 477.5" transform="rotate(-90 128 128)"/><polygon points="113,101 113,155 155,128" fill="#d4ff24"/></svg><span>My<em>Academy</em></span></a>'
     menu = '<a href="/">Início</a>'
     menu += ' <a href="/notas">Anotações</a>'
     menu += ' <a href="/estudo">Estudo</a>'
@@ -442,6 +515,7 @@ def pagina(titulo, corpo, extra=""):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(titulo)} - MyAcademy</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 {extra}
 </head>
 <body>
@@ -799,6 +873,8 @@ class Handler(BaseHTTPRequestHandler):
             if partes[0] == "style.css":
                 with open(os.path.join(AQUI, "style.css"), "rb") as f:
                     return self.enviar(f.read(), "text/css; charset=utf-8")
+            if partes[0] == "favicon.svg":
+                return self.enviar(FAVICON_SVG, "image/svg+xml", extra={"Cache-Control": "public, max-age=3600"})
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
@@ -885,6 +961,7 @@ def main():
         sys.exit("Não consegui abrir nenhuma porta.")
     srv.daemon_threads = True
     url = f"http://localhost:{porta}"
+    banner()
     print("=" * 56)
     print(" MyAcademy rodando em:", url)
     print(" Para encerrar, feche esta janela ou pressione Ctrl+C.")
