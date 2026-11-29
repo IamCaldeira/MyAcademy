@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MyAcademy - cadastra várias pastas, com dois modos de leitura.
+"""MyAcademy - visual com tema claro e escuro.
 
 Como rodar:  python myacademy.py --pasta D:/Cursos"""
 
@@ -424,6 +424,9 @@ def fmt_min(seg):
     return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
 
 
+# O visual fica no arquivo style.css, que deve estar na mesma pasta deste programa.
+
+
 def pagina(titulo, corpo, extra=""):
     """Moldura comum de todas as páginas."""
     marca = '<a href="/"><strong>MyAcademy</strong></a>'
@@ -438,6 +441,7 @@ def pagina(titulo, corpo, extra=""):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(titulo)} - MyAcademy</title>
+<link rel="stylesheet" href="/style.css">
 {extra}
 </head>
 <body>
@@ -792,6 +796,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.enviar(pagina_busca((qs.get("q") or [""])[0]))
             if partes[0] == "config":
                 return self.enviar(pagina_config())
+            if partes[0] == "style.css":
+                with open(os.path.join(AQUI, "style.css"), "rb") as f:
+                    return self.enviar(f.read(), "text/css; charset=utf-8")
             self.nao_achei()
         except Exception as e:  # noqa
             self.enviar(pagina("Erro", f"<h1>Algo deu errado</h1><pre>{esc(type(e).__name__)}: {esc(e)}</pre>"), codigo=500)
