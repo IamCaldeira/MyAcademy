@@ -8,6 +8,12 @@ Uma plataforma de estudos para os cursos em vídeo que estão no seu computador.
 
 Funciona sem internet, e seus vídeos, anotações e histórico ficam na sua máquina. É um único arquivo Python, sem bibliotecas para instalar.
 
+<p align="center">
+  <a href="https://iamcaldeira.github.io/simulador-myacademy/index.html">
+    <img src="assets/readme/botao-simulador.svg" alt="Abrir o simulador do MyAcademy" width="420">
+  </a>
+</p>
+
 ![Tela inicial do MyAcademy, com a meta do dia, a aula para continuar e os cursos em andamento](assets/capturas/01-inicio.png)
 
 <img src="assets/readme/divisor.svg" alt="" width="100%">
